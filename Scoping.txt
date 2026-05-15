@@ -1,0 +1,175 @@
+import pandas as pd
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+import openpyxl
+from openpyxl.styles import Alignment
+import os
+import traceback
+from datetime import datetime
+
+class ICFRTemplateFixer:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("ICFR Scoping Tool v10.2 - Excel Error Fix")
+        self.root.geometry("800x850")
+
+        self.data_file_path = tk.StringVar()
+        self.template_file_path = tk.StringVar()
+        self.current_year = datetime.now().year - 1
+
+        self.setup_ui()
+
+    def setup_ui(self):
+        main_frame = ttk.Frame(self.root, padding="20")
+        main_frame.pack(fill="both", expand=True)
+
+        ttk.Label(main_frame, text="ICFR 파일 손상 방지 및 최종 업데이트 (v10.2)",
+                  font=("Malgun Gothic", 14, "bold")).pack(pady=10)
+
+        for label, var in [("1. 재무 데이터 (Raw)", self.data_file_path), 
+                           ("2. 결과 템플릿 (Template)", self.template_file_path)]:
+            frame = ttk.LabelFrame(main_frame, text=f" {label} ", padding="10")
+            frame.pack(fill="x", pady=5)
+            ttk.Entry(frame, textvariable=var).pack(side="left", fill="x", expand=True, padx=(0, 5))
+            ttk.Button(frame, text="파일 선택", command=lambda v=var: self.browse_file(v)).pack(side="right")
+
+        run_btn = tk.Button(main_frame, text="데이터 강제 주입 및 실행",
+                            bg="#21618C", fg="white", font=("Malgun Gothic", 12, "bold"),
+                            height=2, command=self.process_all)
+        run_btn.pack(fill="x", pady=20)
+
+        self.log_area = tk.Text(main_frame, height=22, font=("Consolas", 10), bg="#FDFEFE")
+        self.log_area.pack(fill="both", expand=True)
+
+    def browse_file(self, target_var):
+        path = filedialog.askopenfilename(filetypes=[("Excel files", "*.xlsx")])
+        if path: target_var.set(path)
+
+    def log(self, msg):
+        self.log_area.insert(tk.END, msg + "\n")
+        self.log_area.see(tk.END)
+        self.root.update()
+
+    def write_final(self, ws, cell_addr, value, alignment=None):
+        target_cell = ws[cell_addr]
+        for merged_range in ws.merged_cells.ranges:
+            if cell_addr in merged_range:
+                target_cell = ws.cell(row=merged_range.min_row, column=merged_range.min_col)
+                break
+        
+        target_cell.value = None 
+        target_cell.data_type = 's' if isinstance(value, str) else 'n'
+        target_cell.value = value
+        
+        if alignment:
+            target_cell.alignment = alignment
+
+    def get_fss_scale(self, avg_100m):
+        table = [[0, 100, 0.4, 0.0], [100, 300, 0.6, 0.001], [300, 700, 0.8, 0.0005],
+                 [700, 1000, 1.0, 0.00066667], [1000, 2000, 1.2, 0.0003], [2000, 5000, 1.5, 0.0001],
+                 [5000, 10000, 1.8, 0.00006], [10000, 20000, 2.1, 0.00003], [20000, 50000, 2.4, 0.00002],
+                 [50000, 100000, 3.0, 0.00012], [100000, 200000, 3.6, 0.000007], [200000, 500000, 4.3, 0.00000233],
+                 [500000, float('inf'), 5.0, 0.0]]
+        for m_v, max_v, base, rate in table:
+            if m_v <= avg_100m < max_v: return base + (avg_100m - m_v) * rate
+        return 5.0
+
+    def detect_columns(self, df_raw):
+        for r in range(min(30, len(df_raw))):
+            row = df_raw.iloc[r]
+            temp_n, temp_v = None, None
+            for c, v in enumerate(row):
+                if not isinstance(v, str): continue
+                clean = v.replace(' ', '').replace('\n', '').lower()
+                if clean == '계정명': temp_n = c
+                elif '총액' in clean and ('krw' in clean or 'round' in clean): temp_v = c
+            if temp_n is not None and temp_v is not None: return r, temp_n, temp_v
+        return None, None, None
+
+    def process_all(self):
+        try:
+            self.log_area.delete('1.0', tk.END)
+            self.log(">>> [1단계] 데이터 추출 및 변수 산출 중...")
+            
+            xl = pd.ExcelFile(self.data_file_path.get())
+            target_sheet = next((s for s in xl.sheet_names if '재무제표' in s), xl.sheet_names[0])
+            df_raw = pd.read_excel(self.data_file_path.get(), sheet_name=target_sheet, header=None)
+            h_row, n_col, v_col = self.detect_columns(df_raw)
+            
+            df = df_raw.iloc[h_row+1:].copy()
+            def get_val(name):
+                target = name.replace(' ', '')
+                mask = df.iloc[:, n_col].astype(str).str.replace(' ', '').str.contains(target, na=False)
+                return float(df[mask].iloc[0, v_col])
+
+            ni = get_val('법인세비용차감전순이익')
+            assets, rev = get_val('자산총계'), get_val('매출액')
+            
+            co_pm = ni * 0.05  # 세전이익 5% (원 단위)
+            year = self.current_year
+
+            self.log(">>> [2단계] 템플릿 데이터 주입 시작...")
+            wb = openpyxl.load_workbook(self.template_file_path.get())
+            
+            fss_basis_val = 0 # 원 단위 기준
+            if '2.금감원' in wb.sheetnames:
+                ws_fss = wb['2.금감원']
+                raw_c4 = ws_fss['C4'].value
+                try:
+                    fss_basis_val = float(raw_c4) if raw_c4 is not None else 0
+                except (ValueError, TypeError):
+                    fss_basis_val = 0
+
+            if '1.중요성기준' in wb.sheetnames:
+                ws = wb['1.중요성기준']
+                left_align = Alignment(wrapText=True, vertical='center', horizontal='left')
+
+                # 기초 데이터 입력 및 42행 계산 결과 반영
+                self.write_final(ws, 'B41', f"-   {year}년 연결 세전순이익 : {ni/1e8:,.2f}억원")
+                self.write_final(ws, 'B42', f"- 감사인과의 협의에 따라 조정 계수를 세전순이익에 5%를 적용: {co_pm/1e8:,.2f}억원")
+                self.write_final(ws, 'C58', co_pm / 1e6) 
+                self.write_final(ws, 'F58', f"PM은 {co_pm/1e8:,.2f}억원의 50%인 {(co_pm*0.5)/1e8:,.2f}억임")
+                
+                # --- 48행~50행: 42행(co_pm) 기준으로 반영 ---
+                self.write_final(ws, 'B48', f"- {year}년 중요성 금액 : {co_pm/1e8:,.2f}억 (연결기준)")
+                self.write_final(ws, 'B49', f"  · 중요한 미비점 금액 : {(co_pm*0.5)/1e8:,.2f}억 이상 (중요성 금액의 50%)")
+                self.write_final(ws, 'B50', f"  · 단순한 미비점 금액 : {(co_pm*0.2)/1e8:,.2f}억 미만 (중요성 금액의 20%)")
+                
+                # --- 62행 ~ 64행: 최종 PM 선정 및 64행 20% 수정 ---
+                final_pm = min(co_pm, fss_basis_val) if fss_basis_val > 0 else co_pm
+                
+                self.write_final(ws, 'B62', f"- {year}년 중요성 금액 : {final_pm/1e8:,.2f}억 (연결기준)")
+                self.write_final(ws, 'B63', f"  · 중요한 미비점 금액 : {(final_pm*0.5)/1e8:,.2f}억 이상 (중요성 금액의 50%)")
+                self.write_final(ws, 'B64', f"  · 단순한 미비점 금액 : {(final_pm*0.2)/1e8:,.2f}억 미만 (중요성 금액의 20%)")
+
+                # 하단 텍스트
+                ni_15 = ni * 0.15
+                self.write_final(ws, 'B105', (f"[선정 기준]\n유의한 계정과목 산정 기준이 법인세비용차감전 순이익인 점을 고려하여, {year}년 법인세비용 차감전 순이익의 15%를 \"주요 재무지표\" 금액으로 산정 함\n"
+                                             f" - {year}년 법인세비용 차감전 연결 순이익: {ni/1e8:,.2f}억원\n"
+                                             f" - 주요재무지표 금액: {ni/1e8:,.2f}억원 x 15% : {ni_15/1e8:,.2f} 억원"), left_align)
+                self.write_final(ws, 'B110', (f"[선정 기준]\n - 보수적인 관점에서 \"중요성 금액\"은 전체중요성이 아닌 수행 중요성을 기준으로 하였음\n"
+                                             f" - 따라서, Specific scope 산정을 위한 중요성 금액은 {(final_pm*0.5*4)/1e8:,.2f}억원 임 (수행중요성 {(final_pm*0.5)/1e8:,.2f}억원 x 4)"), left_align)
+                self.write_final(ws, 'B115', (f"[선정 기준]\n - Limited scope 산정을 위한 중요성 금액은 {(final_pm*0.5*8)/1e8:,.2f}억원 임 (수행중요성 {(final_pm*0.5)/1e8:,.2f}억원 x 8)"), left_align)
+
+                self.log("  [OK] 1번 탭(중요성기준) 업데이트 완료")
+
+            if '2.금감원' in wb.sheetnames:
+                ws = wb['2.금감원']
+                self.write_final(ws, 'D5', f"{year}-12-31 기준")
+                self.write_final(ws, 'D6', assets)
+                self.write_final(ws, 'D7', rev)
+                self.log("  [OK] 2번 탭(금감원) 재무 수치 업데이트 완료")
+
+            out_path = os.path.join(os.path.dirname(self.data_file_path.get()), f"ICFR_Scoping_v10.2_Fixed.xlsx")
+            wb.save(out_path)
+            self.log(f"\n>>> 작업 성공! 파일 경로: {out_path}")
+            messagebox.showinfo("완료", "48~50행 반영 및 64행 20% 수정을 완료했습니다.")
+
+        except Exception as e:
+            self.log(f"[에러] {str(e)}\n{traceback.format_exc()}")
+            messagebox.showerror("오류", f"처리 중 에러 발생: {e}")
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = ICFRTemplateFixer(root)
+    root.mainloop()
